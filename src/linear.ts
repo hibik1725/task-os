@@ -25,6 +25,26 @@ export type LinearWorkflowState = {
   name: string;
 };
 
+export type LinearUser = {
+  id: string;
+  name?: string;
+  displayName?: string;
+  email?: string;
+};
+
+export type LinearIssueLabel = {
+  id: string;
+  name: string;
+  team?: LinearTeam;
+};
+
+export type LinearProject = {
+  id: string;
+  name: string;
+  slugId?: string;
+  teams?: LinearTeam[];
+};
+
 export type LinearApi = {
   createIssue(session: SessionState): Promise<LinearIssueRef>;
   getIssue(identifier: string): Promise<LinearIssueRef | undefined>;
@@ -46,6 +66,10 @@ type GraphQLResponse<T> = {
 
 export class LinearClient implements LinearApi {
   private readonly apiKey: string;
+  private resolvedTeamId?: string;
+  private resolvedAssigneeId?: string;
+  private resolvedProjectId?: string;
+  private resolvedLabelIds?: string[];
   private readonly statusIdCache = new Map<TaskStatus, string>();
 
   constructor(private readonly config: TaskOsConfig) {
@@ -57,17 +81,17 @@ export class LinearClient implements LinearApi {
   }
 
   async createIssue(session: SessionState): Promise<LinearIssueRef> {
-    if (!this.config.linear.teamId) {
-      throw new LinearConfigError("linear.teamId is required to create Linear issues");
-    }
-
-    const labelIds = this.config.linear.labelIds;
+    const teamId = await this.resolveTeamId();
+    const assigneeId = await this.resolveAssigneeId();
+    const projectId = await this.resolveProjectId(teamId);
+    const labelIds = await this.resolveLabelIds(teamId);
     const input: Record<string, unknown> = {
-      teamId: this.config.linear.teamId,
+      teamId,
       title: session.title,
       description: renderLinearDescription(session),
       labelIds: labelIds.length > 0 ? labelIds : undefined,
-      projectId: this.config.linear.projectId,
+      projectId,
+      assigneeId,
     };
 
     const data = await this.graphql<{
@@ -198,20 +222,77 @@ export class LinearClient implements LinearApi {
     return data.team?.states.nodes ?? [];
   }
 
+  async listUsers(): Promise<LinearUser[]> {
+    const data = await this.graphql<{
+      users: { nodes: Array<{ id: string; name?: string; displayName?: string; email?: string }> };
+    }>(
+      `query LinearUsers {
+        users(first: 250) {
+          nodes { id name displayName email }
+        }
+      }`,
+      {},
+    );
+    return data.users.nodes;
+  }
+
+  async listIssueLabels(): Promise<LinearIssueLabel[]> {
+    const data = await this.graphql<{
+      issueLabels: {
+        nodes: Array<{
+          id: string;
+          name: string;
+          team?: null | { id: string; name: string; key?: string };
+        }>;
+      };
+    }>(
+      `query LinearIssueLabels {
+        issueLabels(first: 250) {
+          nodes { id name team { id name key } }
+        }
+      }`,
+      {},
+    );
+    return data.issueLabels.nodes.map((label) => ({
+      id: label.id,
+      name: label.name,
+      team: label.team ?? undefined,
+    }));
+  }
+
+  async listProjects(): Promise<LinearProject[]> {
+    const data = await this.graphql<{
+      projects: {
+        nodes: Array<{
+          id: string;
+          name: string;
+          slugId?: string;
+        }>;
+      };
+    }>(
+      `query LinearProjects {
+        projects(first: 250) {
+          nodes { id name slugId }
+        }
+      }`,
+      {},
+    );
+    return data.projects.nodes.map((project) => ({
+      id: project.id,
+      name: project.name,
+      slugId: project.slugId,
+    }));
+  }
+
   private async resolveStateId(status: TaskStatus): Promise<string> {
     const configured = this.config.linear.statusIds[status];
     if (configured) return configured;
     const cached = this.statusIdCache.get(status);
     if (cached) return cached;
 
-    if (!this.config.linear.teamId) {
-      throw new LinearConfigError(
-        `linear.teamId or linear.statusIds.${status} is required to resolve Linear workflow state`,
-      );
-    }
-
+    const teamId = await this.resolveTeamId();
     const expectedName = this.config.linear.status[status].toLowerCase();
-    const states = await this.listTeamStates(this.config.linear.teamId);
+    const states = await this.listTeamStates(teamId);
     const state = states.find((item) => item.name.toLowerCase() === expectedName);
     if (!state) {
       throw new LinearConfigError(
@@ -220,6 +301,93 @@ export class LinearClient implements LinearApi {
     }
     this.statusIdCache.set(status, state.id);
     return state.id;
+  }
+
+  private async resolveTeamId(): Promise<string> {
+    if (this.config.linear.teamId) return this.config.linear.teamId;
+    if (this.resolvedTeamId) return this.resolvedTeamId;
+    const teamKey = this.config.linear.teamKey;
+    if (!teamKey) {
+      throw new LinearConfigError("linear.teamId or linear.teamKey is required to create Linear issues");
+    }
+
+    const teams = await this.listTeams();
+    const team = teams.find((item) => item.key?.toLowerCase() === teamKey.toLowerCase());
+    if (!team) {
+      throw new LinearConfigError(`Linear team key not found: ${teamKey}`);
+    }
+    this.resolvedTeamId = team.id;
+    return team.id;
+  }
+
+  private async resolveAssigneeId(): Promise<string | undefined> {
+    if (this.config.linear.assigneeId) return this.config.linear.assigneeId;
+    if (this.resolvedAssigneeId) return this.resolvedAssigneeId;
+
+    const expectedEmail = this.config.linear.assigneeEmail?.trim().toLowerCase();
+    const expectedName = this.config.linear.assigneeName?.trim();
+    if (!expectedEmail && !expectedName) return undefined;
+
+    const users = await this.listUsers();
+    const user = users.find((item) => userMatches(item, { email: expectedEmail, name: expectedName }));
+    if (!user) {
+      const expected = expectedEmail ?? expectedName;
+      throw new LinearConfigError(
+        `Could not find Linear assignee "${expected}". Set linear.assigneeId or run task-os setup linear --print-users.`,
+      );
+    }
+    this.resolvedAssigneeId = user.id;
+    return user.id;
+  }
+
+  private async resolveProjectId(teamId: string): Promise<string | undefined> {
+    if (this.config.linear.projectId) return this.config.linear.projectId;
+    if (this.resolvedProjectId) return this.resolvedProjectId;
+
+    const expectedName = this.config.linear.projectName?.trim();
+    const expectedSlugId = this.config.linear.projectSlugId?.trim();
+    if (!expectedName && !expectedSlugId) return undefined;
+
+    const projects = await this.listProjects();
+    const project = projects.find((item) =>
+      projectMatches(item, {
+        name: expectedName,
+        slugId: expectedSlugId,
+        teamId,
+      }),
+    );
+    if (!project) {
+      const expected = expectedSlugId ?? expectedName;
+      throw new LinearConfigError(
+        `Could not find Linear project "${expected}" for the configured team. Set linear.projectId or run task-os setup linear --print-projects.`,
+      );
+    }
+    this.resolvedProjectId = project.id;
+    return project.id;
+  }
+
+  private async resolveLabelIds(teamId: string): Promise<string[]> {
+    if (this.resolvedLabelIds) return this.resolvedLabelIds;
+
+    const configuredIds = this.config.linear.labelIds;
+    const configuredNames = this.config.linear.labelNames;
+    if (configuredNames.length === 0) {
+      this.resolvedLabelIds = uniqueStrings(configuredIds);
+      return this.resolvedLabelIds;
+    }
+
+    const labels = await this.listIssueLabels();
+    const resolvedNames = configuredNames.map((name) => {
+      const label = labels.find((item) => labelMatches(item, name, teamId));
+      if (!label) {
+        throw new LinearConfigError(
+          `Could not find Linear label "${name}" for the configured team. Set linear.labelIds or run task-os setup linear --print-labels.`,
+        );
+      }
+      return label.id;
+    });
+    this.resolvedLabelIds = uniqueStrings([...configuredIds, ...resolvedNames]);
+    return this.resolvedLabelIds;
   }
 
   private async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
@@ -253,4 +421,36 @@ export class LinearClient implements LinearApi {
 
 function stripUndefined(input: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined));
+}
+
+function uniqueStrings(values: string[]): string[] {
+  return [...new Set(values.filter((value) => value.trim().length > 0))];
+}
+
+function userMatches(user: LinearUser, expected: { email?: string; name?: string }): boolean {
+  if (expected.email && user.email?.toLowerCase() === expected.email) return true;
+  if (!expected.name) return false;
+  const expectedName = normalizeComparable(expected.name);
+  return [user.name, user.displayName, user.email?.split("@")[0]]
+    .filter((value): value is string => Boolean(value))
+    .some((value) => normalizeComparable(value) === expectedName);
+}
+
+function projectMatches(
+  project: LinearProject,
+  expected: { name?: string; slugId?: string; teamId: string },
+): boolean {
+  const belongsToTeam = !project.teams || project.teams.length === 0 || project.teams.some((team) => team.id === expected.teamId);
+  if (!belongsToTeam) return false;
+  if (expected.slugId && normalizeComparable(project.slugId) === normalizeComparable(expected.slugId)) return true;
+  return Boolean(expected.name && normalizeComparable(project.name) === normalizeComparable(expected.name));
+}
+
+function labelMatches(label: LinearIssueLabel, expectedName: string, teamId: string): boolean {
+  const belongsToTeam = !label.team || label.team.id === teamId;
+  return belongsToTeam && normalizeComparable(label.name) === normalizeComparable(expectedName);
+}
+
+function normalizeComparable(value: string | undefined): string {
+  return (value ?? "").trim().toLowerCase().replaceAll(/[\s._-]+/g, "");
 }

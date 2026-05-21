@@ -21,7 +21,7 @@ import {
   currentSessionPath,
   sessionPaths,
 } from "./paths.js";
-import { renderSessionLogLine, renderTaskMarkdown } from "./templates.js";
+import { renderPlanMarkdown, renderSessionLogLine, renderTaskMarkdown } from "./templates.js";
 import { nowIso } from "./time.js";
 
 export type StartSessionOptions = {
@@ -53,6 +53,43 @@ export type HandoffSessionOptions = {
   to: string;
   note?: string;
   taskStatus?: Exclude<TaskStatus, "done">;
+};
+
+export const sessionLogKinds = ["note", "stop_snapshot", "session_end_snapshot", "plan_missing"] as const;
+export type SessionLogKind = (typeof sessionLogKinds)[number];
+
+export type LogSessionOptions = {
+  sessionId?: string;
+  repoPath?: string;
+  kind?: SessionLogKind;
+  agent?: string;
+  message: string;
+};
+
+export type PlanPathOptions = {
+  sessionId?: string;
+  repoPath?: string;
+  ensure?: boolean;
+};
+
+export type SavePlanOptions = {
+  sessionId?: string;
+  repoPath?: string;
+  content: string;
+  sourcePath?: string;
+};
+
+export type CheckPlanOptions = {
+  sessionId?: string;
+  repoPath?: string;
+  logMissing?: boolean;
+};
+
+export type PlanCheckResult = {
+  session: SessionState;
+  path: string;
+  exists: boolean;
+  substantive: boolean;
 };
 
 export async function startSession(options: StartSessionOptions): Promise<SessionState> {
@@ -215,6 +252,63 @@ export async function handoffSession(options: HandoffSessionOptions): Promise<Se
   return state;
 }
 
+export async function logSession(options: LogSessionOptions): Promise<SessionState> {
+  const repoPath = path.resolve(options.repoPath ?? process.cwd());
+  const state = await loadSessionOrCurrent(repoPath, options.sessionId);
+  const now = nowIso();
+  state.updated_at = now;
+  await saveSessionState(state);
+  await appendEvent(state, "note", {
+    kind: options.kind ?? "note",
+    agent: options.agent,
+    note: options.message,
+  });
+  await indexSession(state);
+  return state;
+}
+
+export async function planPath(options: PlanPathOptions): Promise<string> {
+  const repoPath = path.resolve(options.repoPath ?? process.cwd());
+  const state = await loadSessionOrCurrent(repoPath, options.sessionId);
+  if (options.ensure) await ensurePlanFile(state);
+  return sessionPaths(state.repo_path, state.session_id).plan;
+}
+
+export async function saveSessionPlan(options: SavePlanOptions): Promise<{ session: SessionState; path: string }> {
+  const repoPath = path.resolve(options.repoPath ?? process.cwd());
+  const state = await loadSessionOrCurrent(repoPath, options.sessionId);
+  const paths = sessionPaths(state.repo_path, state.session_id);
+  await ensureDir(paths.dir);
+  await writeTextAtomic(paths.plan, normalizePlanContent(options.content));
+  state.updated_at = nowIso();
+  await saveSessionState(state);
+  await appendEvent(state, "artifact_added", {
+    kind: "plan",
+    path: paths.plan,
+    source_path: options.sourcePath,
+  });
+  await indexSession(state);
+  return { session: state, path: paths.plan };
+}
+
+export async function checkSessionPlan(options: CheckPlanOptions): Promise<PlanCheckResult> {
+  const repoPath = path.resolve(options.repoPath ?? process.cwd());
+  const state = await loadSessionOrCurrent(repoPath, options.sessionId);
+  const paths = sessionPaths(state.repo_path, state.session_id);
+  const exists = await pathExists(paths.plan);
+  const text = exists ? await readText(paths.plan) : undefined;
+  const substantive = Boolean(text && hasSubstantivePlan(text, state));
+  if (!substantive && options.logMissing) {
+    await logSession({
+      sessionId: state.session_id,
+      repoPath: state.repo_path,
+      kind: "plan_missing",
+      message: `Plan is missing or still empty at ${paths.plan}`,
+    });
+  }
+  return { session: state, path: paths.plan, exists, substantive };
+}
+
 export async function loadSession(repoPath: string, sessionId: string): Promise<SessionState> {
   const paths = sessionPaths(path.resolve(repoPath), sessionId);
   return readJson(paths.session, sessionStateSchema, undefined as never);
@@ -289,9 +383,18 @@ async function writeSessionFiles(state: SessionState): Promise<void> {
   const paths = sessionPaths(state.repo_path, state.session_id);
   await ensureDir(paths.dir);
   await writeTextAtomic(paths.task, renderTaskMarkdown(state));
+  await writeTextAtomic(paths.plan, renderPlanMarkdown(state));
   await writeJsonAtomic(paths.session, sessionStateSchema.parse(state));
   await writeTextAtomic(paths.events, "");
   await writeJsonAtomic(paths.syncState, syncStateSchema.parse({ synced_event_ids: [], queued_event_ids: [] }));
+}
+
+async function ensurePlanFile(state: SessionState): Promise<void> {
+  const paths = sessionPaths(state.repo_path, state.session_id);
+  await ensureDir(paths.dir);
+  if (!(await pathExists(paths.plan))) {
+    await writeTextAtomic(paths.plan, renderPlanMarkdown(state));
+  }
 }
 
 async function setCurrentSession(repoPath: string, sessionId: string): Promise<void> {
@@ -350,6 +453,21 @@ async function appendTaskLogLine(taskPath: string, line: string): Promise<void> 
 
 export function parseTaskStatus(input: string): TaskStatus {
   return taskStatusSchema.parse(input);
+}
+
+export function parseSessionLogKind(input: string): SessionLogKind {
+  if ((sessionLogKinds as readonly string[]).includes(input)) return input as SessionLogKind;
+  throw new Error(`Invalid log kind "${input}". Expected one of: ${sessionLogKinds.join("|")}`);
+}
+
+function normalizePlanContent(content: string): string {
+  return content.endsWith("\n") ? content : `${content}\n`;
+}
+
+function hasSubstantivePlan(content: string, state: SessionState): boolean {
+  const trimmed = content.trim();
+  if (!trimmed) return false;
+  return trimmed !== renderPlanMarkdown(state).trim();
 }
 
 async function refreshTaskMetadata(state: SessionState): Promise<void> {

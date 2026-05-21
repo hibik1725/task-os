@@ -15,8 +15,14 @@ export const configSchema = z.object({
     apiUrl: z.string().url(),
     teamId: z.string().optional(),
     teamKey: z.string().optional(),
+    assigneeId: z.string().optional(),
+    assigneeName: z.string().default("hibiki.tatsuno"),
+    assigneeEmail: z.string().email().optional(),
     projectId: z.string().optional(),
-    labels: z.array(z.string()).default(["task-os", "agent-session"]),
+    projectName: z.string().optional(),
+    projectSlugId: z.string().optional(),
+    labels: z.array(z.string()).default([]),
+    labelNames: z.array(z.string()).default([]),
     labelIds: z.array(z.string()).default([]),
     status: z.object({
       active: z.string().default("In Progress"),
@@ -148,7 +154,9 @@ export function defaultConfig(): TaskOsConfig {
     version: 1,
     linear: {
       apiUrl: "https://api.linear.app/graphql",
-      labels: ["task-os", "agent-session"],
+      assigneeName: "hibiki.tatsuno",
+      labels: [],
+      labelNames: [],
       labelIds: [],
       status: {
         active: "In Progress",

@@ -6,12 +6,13 @@ Use this when starting a fresh AI-assisted investigation.
 
 ```bash
 task-os register
-task-os start "Compare AI Gateway OSS" --type research
+# then submit your first prompt in Claude Code or Codex
 ```
 
 Result:
 
-- Creates a local session.
+- Registers the repo and installs local hooks.
+- The first `UserPromptSubmit` creates a local session using the prompt as the title.
 - Creates a Linear issue if Linear is configured.
 - Marks the task as `active`.
 
@@ -84,27 +85,41 @@ Result:
 - Local `task_status` becomes `blocked`.
 - Linear moves to Blocked.
 
-## 6. Claude Code SessionEnd Hook
+## 6. Automatic Claude Code and Codex Hooks
 
-Claude Code can call:
+`task-os register` installs local hooks for both tools by default.
 
 ```bash
-task-os session-end --task-status needs_review --summary "Session ended"
+task-os register
 ```
 
-This records that the AI session ended without assuming the task is done.
+Hook behavior:
 
-## 7. Codex or Other Agents Without Hooks
+- `SessionStart`: injects existing task-os context when present.
+- `UserPromptSubmit`: creates or attaches a session on the first user prompt.
+- `Stop`: writes a `stop_snapshot` event without ending the task.
+- Claude `SessionEnd`: ends the AI session as `needs_review` for terminal exits.
 
-Use an explicit command or wrapper:
+Codex hooks are written to `~/.codex/hooks.json`, so open `/hooks` in Codex and trust the new task-os hooks after registration.
+
+## 7. Manual or Wrapper-Based Agents
+
+Use an explicit command or wrapper when an agent does not support lifecycle hooks:
 
 ```bash
 task-os start "Implement feature" --type coding
-# run Codex / agent
+PLAN_PATH="$(task-os plan path --ensure)"
+# run agent
+task-os log --kind session_end_snapshot --agent other --message "Wrapper exited"
 task-os session-end --task-status needs_review
 ```
 
 The important invariant is that all agents write the same local state model.
+When an agent needs to produce a plan, inject this instruction into the prompt or wrapper context:
+
+```txt
+If you produce an implementation plan, write it to the PLAN.md path printed by task-os plan path --ensure.
+```
 
 ## 8. Handoff Between Agents
 
@@ -138,7 +153,7 @@ task-os doctor
 
 Common fixes:
 
-- Set `TASK_OS_LINEAR_API_KEY`.
+- Configure the API key with `printf '%s' 'lin_api_...' | task-os setup linear --api-key-stdin`.
 - Add `linear.teamId` to `~/.task-os/config.yaml`.
 - Correct workflow status names or set `statusIds`.
 - Run `task-os register` and `task-os start` before expecting Linear issues.

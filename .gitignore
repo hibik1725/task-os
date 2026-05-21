@@ -2,4 +2,7 @@ node_modules/
 dist/
 coverage/
 .task-os-test/
+.env
+.env.*
+!.env.example
 .DS_Store

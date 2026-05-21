@@ -52,7 +52,13 @@ Logs:
 
 ## Environment Variables
 
-Set Linear API key for launchd:
+Recommended: store the Linear API key in `~/.task-os/.env`, which `task-os` reads when launchd runs the CLI.
+
+```bash
+printf '%s' 'lin_api_...' | task-os setup linear --api-key-stdin
+```
+
+If you prefer launchd-managed environment variables, this also works:
 
 ```bash
 launchctl setenv TASK_OS_LINEAR_API_KEY "lin_api_..."
@@ -80,4 +86,3 @@ If Linear API calls fail:
 - Local state remains valid.
 - Failed actions are written to `~/.task-os/outbox.jsonl`.
 - The next `sync` or `watch` run retries them.
-

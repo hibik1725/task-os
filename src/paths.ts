@@ -9,6 +9,8 @@ export function globalPaths(home = taskOsHome()) {
   return {
     home,
     config: path.join(home, "config.yaml"),
+    env: path.join(home, ".env"),
+    envExample: path.join(home, ".env.example"),
     repos: path.join(home, "repos.json"),
     sessionIndex: path.join(home, "session_index.json"),
     outbox: path.join(home, "outbox.jsonl"),
@@ -19,6 +21,26 @@ export function globalPaths(home = taskOsHome()) {
 
 export function agentDir(repoPath: string): string {
   return path.join(repoPath, ".agent");
+}
+
+export function agentSessionsDir(repoPath: string): string {
+  return path.join(agentDir(repoPath), "agent_sessions");
+}
+
+export function agentSessionDir(repoPath: string, agent: string): string {
+  return path.join(agentSessionsDir(repoPath), agent);
+}
+
+export function agentSessionMappingPath(repoPath: string, agent: string, mappingId: string): string {
+  return path.join(agentSessionDir(repoPath, agent), `${mappingId}.json`);
+}
+
+export function codexHome(): string {
+  return process.env.TASK_OS_CODEX_HOME ?? path.join(os.homedir(), ".codex");
+}
+
+export function codexHooksPath(): string {
+  return path.join(codexHome(), "hooks.json");
 }
 
 export function currentSessionPath(repoPath: string): string {
@@ -38,6 +60,7 @@ export function sessionPaths(repoPath: string, sessionId: string) {
   return {
     dir,
     task: path.join(dir, "TASK.md"),
+    plan: path.join(dir, "PLAN.md"),
     session: path.join(dir, "session.json"),
     events: path.join(dir, "events.jsonl"),
     syncState: path.join(dir, "sync_state.json"),

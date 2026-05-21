@@ -10,6 +10,7 @@ import {
   type SessionIndexFile,
   type TaskOsConfig,
 } from "./schemas.js";
+import { ensureEnvExample } from "./env.js";
 import { ensureDir, pathExists, readJson, readText, writeJsonAtomic, writeTextAtomic } from "./fs-json.js";
 import { agentDir, globalPaths, sessionsDir } from "./paths.js";
 import { nowIso } from "./time.js";
@@ -19,6 +20,7 @@ export async function initGlobal(): Promise<string> {
   await ensureDir(paths.home);
   await ensureDir(paths.logsDir);
   await ensureDir(paths.templatesDir);
+  await ensureEnvExample();
 
   if (!(await pathExists(paths.config))) {
     await writeTextAtomic(paths.config, YAML.stringify(defaultConfig()));
